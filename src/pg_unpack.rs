@@ -157,6 +157,9 @@ fn unzip_txz(zip_file_path: &PathBuf, cache_dir: &PathBuf) -> Result<PathBuf, Pg
         source: Some(Box::new(e)),
         message: Some(format!("could not read {} in the zip", entry_name)),
     })?;
+    // `PgAccess` creates the cache dir, but a direct caller of `unpack_postgres` may not have.
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| unpack_failure(e, format!("could not create {}", cache_dir.display())))?;
     copy_to_new_file(&mut entry, &target_path)?;
     Ok(target_path)
 }
@@ -179,7 +182,8 @@ fn copy_to_new_file(reader: &mut impl std::io::Read, target_path: &Path) -> PgRe
     File::create(target_path)
         .and_then(|mut target_file| std::io::copy(reader, &mut target_file))
         .map(|_| ())
-        .map_err(|e| unpack_failure(e, format!("could not write {}", target_path.display())))
+        // Reading damaged data fails here as well as writing, so the text names neither.
+        .map_err(|e| unpack_failure(e, format!("could not unpack to {}", target_path.display())))
 }
 
 ///
@@ -528,6 +532,41 @@ mod tests {
         assert_eq!(txz_file_path, cache_dir.join("escaped.txz"));
         assert_eq!(std::fs::read(&txz_file_path).unwrap(), b"txz contents");
         assert!(!dir.path().join("escaped.txz").exists());
+    }
+
+    #[tokio::test]
+    async fn unpack_postgres_creates_a_missing_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_file_path = write_good_zip(dir.path());
+        let cache_dir = dir.path().join("absent").join("cache");
+
+        unpack_postgres(&zip_file_path, &cache_dir).await.unwrap();
+        assert_complete_tree(&cache_dir);
+    }
+
+    #[test]
+    fn unzip_txz_reports_a_damaged_entry_as_unpack_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().to_path_buf();
+        let zip_file_path = cache_dir.join("binaries.zip");
+        let entry_name = "postgres.txz";
+        let mut zip_bytes = test_archives::zip_with_entry(entry_name, b"txz contents");
+        // The entry's data starts after its 30-byte local header and its name.
+        zip_bytes[30 + entry_name.len() + 4] ^= 0xff;
+        std::fs::write(&zip_file_path, zip_bytes).unwrap();
+
+        let error = unzip_txz(&zip_file_path, &cache_dir).unwrap_err();
+        assert_eq!(error.error_type, PgEmbedErrorType::UnpackFailure);
+    }
+
+    #[test]
+    fn decompress_xz_reports_a_damaged_txz_as_unpack_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let txz_file_path = dir.path().join("postgres.txz");
+        std::fs::write(&txz_file_path, b"not an xz stream").unwrap();
+
+        let error = decompress_xz(&txz_file_path).unwrap_err();
+        assert_eq!(error.error_type, PgEmbedErrorType::UnpackFailure);
     }
 
     #[test]
