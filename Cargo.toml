@@ -29,11 +29,16 @@ tokio = { version = "1", features = ["full"], optional = true }
 async-std = { version = "1.9.0", features = ["attributes"], optional = true }
 futures = "0.3"
 thiserror = "1.0"
-archiver-rs = "0.5"
 sqlx_tokio = { version = "0.6", features = ["runtime-tokio-rustls", "postgres", "migrate"], package = "sqlx", optional = true }
 sqlx_async_std = { version = "0.6", features = ["runtime-async-std-rustls", "postgres", "migrate"], package = "sqlx", optional = true }
 sqlx_actix = { version = "0.6", features = ["runtime-actix-rustls", "postgres", "migrate"], package = "sqlx", optional = true }
-zip = "0.5.11"
+# The postgres package is a deflated zip holding a txz, so no other zip method is compiled in.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+# Not used in code: zip's `deflate-flate2` leaves the choice of decompressor to flate2's own
+# features, and without its default one flate2 does not compile.
+flate2 = "1"
+xz2 = "0.1"
+tar = "0.4"
 log = "0.4"
 dirs = "3.0"
 bytes = "1.0"
@@ -44,9 +49,6 @@ async-trait = "0.1"
 serial_test = "0.5"
 env_logger = "0.8"
 tempfile = "3"
-# Build in-memory zip > txz > tar fixtures for the unpack tests (versions archiver-rs already pulls in).
-tar = "0.4"
-xz2 = "0.1"
 
 [[test]]
 name = "migration_tokio"

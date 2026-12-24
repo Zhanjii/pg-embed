@@ -1,10 +1,10 @@
 //!
 //! Unpack postgresql binaries
 //!
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use archiver_rs::{Archive, Compressed};
 use futures::TryFutureExt;
 
 use crate::pg_errors::{PgEmbedError, PgEmbedErrorType};
@@ -123,39 +123,63 @@ pub(crate) fn remove_leftover_staging_dirs(cache_dir: &Path) {
 /// Returns `Ok(PathBuf(txz_file_path))` file path of the txz archive on success, otherwise returns an error.
 ///
 fn unzip_txz(zip_file_path: &PathBuf, cache_dir: &PathBuf) -> Result<PathBuf, PgEmbedError> {
-    let mut zip = archiver_rs::Zip::open(zip_file_path.as_path()).map_err(|e| PgEmbedError {
+    let zip_file = open_archive_file(zip_file_path)?;
+    let mut zip = zip::ZipArchive::new(zip_file).map_err(|e| PgEmbedError {
         error_type: PgEmbedErrorType::ReadFileError,
         source: Some(Box::new(e)),
-        message: None,
+        message: Some(format!("could not read {}", zip_file_path.display())),
     })?;
-    let file_name = zip
-        .files()
-        .map_err(|e| PgEmbedError {
-            error_type: PgEmbedErrorType::UnpackFailure,
-            source: Some(Box::new(e)),
-            message: None,
-        })?
-        .into_iter()
-        .find(|name| name.ends_with(".txz"));
-    match file_name {
-        Some(file_name) => {
-            // decompress zip
-            let mut target_path = cache_dir.clone();
-            target_path.push(&file_name);
-            zip.extract_single(&target_path.as_path(), file_name.clone())
-                .map_err(|e| PgEmbedError {
-                    error_type: PgEmbedErrorType::UnpackFailure,
-                    source: Some(Box::new(e)),
-                    message: None,
-                })?;
-            Ok(target_path)
+    // An undecodable name is skipped: the postgres txz always has a plain ASCII one, and without
+    // it this ends as the `InvalidPgPackage` below.
+    let entry_name = zip
+        .file_names()
+        .filter_map(|name| name.ok())
+        .find(|name| name.ends_with(".txz"))
+        .map(|name| name.into_owned());
+    // Only the file name is kept, so a name with parent dirs cannot place the txz outside the
+    // cache dir.
+    let target_path = entry_name
+        .as_deref()
+        .and_then(|name| Path::new(name).file_name())
+        .map(|file_name| cache_dir.join(file_name));
+    let (entry_name, target_path) = match (entry_name, target_path) {
+        (Some(entry_name), Some(target_path)) => (entry_name, target_path),
+        _ => {
+            return Err(PgEmbedError {
+                error_type: PgEmbedErrorType::InvalidPgPackage,
+                source: None,
+                message: Some(String::from("no postgresql txz in zip")),
+            })
         }
-        None => Err(PgEmbedError {
-            error_type: PgEmbedErrorType::InvalidPgPackage,
-            source: None,
-            message: Some(String::from("no postgresql txz in zip")),
-        }),
-    }
+    };
+    let mut entry = zip.by_name(&entry_name).map_err(|e| PgEmbedError {
+        error_type: PgEmbedErrorType::UnpackFailure,
+        source: Some(Box::new(e)),
+        message: Some(format!("could not read {} in the zip", entry_name)),
+    })?;
+    copy_to_new_file(&mut entry, &target_path)?;
+    Ok(target_path)
+}
+
+///
+/// Open an archive file, as a `ReadFileError` naming it on error
+///
+fn open_archive_file(file_path: &Path) -> PgResult<File> {
+    File::open(file_path).map_err(|e| PgEmbedError {
+        error_type: PgEmbedErrorType::ReadFileError,
+        source: Some(Box::new(e)),
+        message: Some(format!("could not open {}", file_path.display())),
+    })
+}
+
+///
+/// Write everything `reader` yields to `target_path`, as an `UnpackFailure` naming it on error
+///
+fn copy_to_new_file(reader: &mut impl std::io::Read, target_path: &Path) -> PgResult<()> {
+    File::create(target_path)
+        .and_then(|mut target_file| std::io::copy(reader, &mut target_file))
+        .map(|_| ())
+        .map_err(|e| unpack_failure(e, format!("could not write {}", target_path.display())))
 }
 
 ///
@@ -164,19 +188,10 @@ fn unzip_txz(zip_file_path: &PathBuf, cache_dir: &PathBuf) -> Result<PathBuf, Pg
 /// Returns `Ok(PathBuf(tar_file_path))` (*the file path to the postgresql tar file*) on success, otherwise returns an error.
 ///
 fn decompress_xz(file_path: &PathBuf) -> Result<PathBuf, PgEmbedError> {
-    let mut xz = archiver_rs::Xz::open(file_path.as_path()).map_err(|e| PgEmbedError {
-        error_type: PgEmbedErrorType::ReadFileError,
-        source: Some(Box::new(e)),
-        message: None,
-    })?;
+    let mut xz = xz2::read::XzDecoder::new(open_archive_file(file_path)?);
     // rename file path suffix from .txz to .tar
     let target_path = file_path.with_extension(".tar");
-    xz.decompress(&target_path.as_path())
-        .map_err(|e| PgEmbedError {
-            error_type: PgEmbedErrorType::UnpackFailure,
-            source: Some(Box::new(e)),
-            message: None,
-        })?;
+    copy_to_new_file(&mut xz, &target_path)?;
     Ok(target_path)
 }
 
@@ -186,19 +201,9 @@ fn decompress_xz(file_path: &PathBuf) -> Result<PathBuf, PgEmbedError> {
 /// Returns `Ok(())` on success, otherwise returns an error.
 ///
 fn decompress_tar(file_path: &PathBuf, cache_dir: &PathBuf) -> Result<(), PgEmbedError> {
-    let mut tar = archiver_rs::Tar::open(&file_path.as_path()).map_err(|e| PgEmbedError {
-        error_type: PgEmbedErrorType::ReadFileError,
-        source: Some(Box::new(e)),
-        message: None,
-    })?;
-
-    tar.extract(cache_dir.as_path()).map_err(|e| PgEmbedError {
-        error_type: PgEmbedErrorType::UnpackFailure,
-        source: Some(Box::new(e)),
-        message: None,
-    })?;
-
-    Ok(())
+    tar::Archive::new(open_archive_file(file_path)?)
+        .unpack(cache_dir)
+        .map_err(|e| unpack_failure(e, format!("could not unpack {}", file_path.display())))
 }
 
 ///
@@ -468,15 +473,15 @@ pub(crate) mod test_archives {
         let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
         encoder.write_all(&tar_bytes).unwrap();
         let txz_bytes = encoder.finish().unwrap();
+        zip_with_entry("postgres-darwin-x86_64.txz", &txz_bytes)
+    }
 
+    pub(crate) fn zip_with_entry(entry_name: &str, contents: &[u8]) -> Vec<u8> {
         let mut zip_writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip_writer
-            .start_file(
-                "postgres-darwin-x86_64.txz",
-                zip::write::FileOptions::default(),
-            )
+            .start_file(entry_name, zip::write::SimpleFileOptions::default())
             .unwrap();
-        zip_writer.write_all(&txz_bytes).unwrap();
+        zip_writer.write_all(contents).unwrap();
         zip_writer.finish().unwrap().into_inner()
     }
 
@@ -508,6 +513,44 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_string_lossy().ends_with(extension))
             .collect()
+    }
+
+    #[test]
+    fn unzip_txz_keeps_an_entry_with_parent_dirs_in_its_name_inside_the_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir(&cache_dir).unwrap();
+        let zip_file_path = cache_dir.join("binaries.zip");
+        let zip_bytes = test_archives::zip_with_entry("../escaped.txz", b"txz contents");
+        std::fs::write(&zip_file_path, zip_bytes).unwrap();
+
+        let txz_file_path = unzip_txz(&zip_file_path, &cache_dir).unwrap();
+        assert_eq!(txz_file_path, cache_dir.join("escaped.txz"));
+        assert_eq!(std::fs::read(&txz_file_path).unwrap(), b"txz contents");
+        assert!(!dir.path().join("escaped.txz").exists());
+    }
+
+    #[test]
+    fn unzip_txz_reports_a_file_that_is_not_a_zip_as_read_file_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().to_path_buf();
+        let zip_file_path = cache_dir.join("binaries.zip");
+        std::fs::write(&zip_file_path, b"<html>not a zip</html>").unwrap();
+
+        let error = unzip_txz(&zip_file_path, &cache_dir).unwrap_err();
+        assert_eq!(error.error_type, PgEmbedErrorType::ReadFileError);
+    }
+
+    #[test]
+    fn unzip_txz_reports_a_zip_without_a_txz_as_invalid_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().to_path_buf();
+        let zip_file_path = cache_dir.join("binaries.zip");
+        let zip_bytes = test_archives::zip_with_entry("META-INF/MANIFEST.MF", b"manifest");
+        std::fs::write(&zip_file_path, zip_bytes).unwrap();
+
+        let error = unzip_txz(&zip_file_path, &cache_dir).unwrap_err();
+        assert_eq!(error.error_type, PgEmbedErrorType::InvalidPgPackage);
     }
 
     #[tokio::test]
