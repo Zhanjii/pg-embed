@@ -26,9 +26,6 @@ src/pg_enums.rs: warning: this `impl` can be derived
 src/pg_enums.rs: warning: this `impl` can be derived
 src/pg_unpack.rs: warning: this expression creates a reference which is immediately dereferenced by the compiler: help: change this to: `cache_dir`
 src/pg_unpack.rs: warning: this expression creates a reference which is immediately dereferenced by the compiler: help: change this to: `cache_dir`
-src/pg_unpack.rs: warning: this expression creates a reference which is immediately dereferenced by the compiler: help: change this to: `file_path.as_path()`
-src/pg_unpack.rs: warning: this expression creates a reference which is immediately dereferenced by the compiler: help: change this to: `target_path.as_path()`
-src/pg_unpack.rs: warning: this expression creates a reference which is immediately dereferenced by the compiler: help: change this to: `target_path.as_path()`
 src/pg_unpack.rs: warning: this expression creates a reference which is immediately dereferenced by the compiler: help: change this to: `zip_file_path`
 src/pg_unpack.rs: warning: writing `&PathBuf` instead of `&Path` involves a new object where a slice will do
 src/pg_unpack.rs: warning: writing `&PathBuf` instead of `&Path` involves a new object where a slice will do
